@@ -1,0 +1,61 @@
+# ============================================
+# SECRETS & CREDENCIALES
+# ============================================
+.env
+**/.env
+*.env.*
+!*.env.example
+
+# SSH Keys
+ssh/
+*.pem
+*.key
+id_rsa
+id_rsa.pub
+
+# ============================================
+# DATOS SENSIBLES
+# ============================================
+context/contexto_sesion.txt
+temp/
+logs/
+output/
+rollback/
+
+# QR codes (pueden contener tokens)
+qr.html
+
+# ============================================
+# CONFIGURACIÓN LOCAL
+# ============================================
+soa_config.json
+%APPDATA%/
+
+# n8n data
+%APPDATA%/n8n/
+**/.n8n/
+
+# ============================================
+# DOCKER
+# ============================================
+# Descomenta si no quieres versionar compose:
+# evolution/docker-compose.yml
+
+# ============================================
+# WINDOWS
+# ============================================
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# ============================================
+# SCRIPTS DE TEST
+# ============================================
+test_soa.ps1
+
+# ============================================
+# ITERACIONES / ESTADO RUNTIME
+# ============================================
+temp/iteraciones.json
+workspace/

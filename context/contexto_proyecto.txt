@@ -1,0 +1,653 @@
+
+════════════════════════════════════════════════════════════════
+ SOA — CONTEXTO DEL PROYECTO
+ Sistema Orquestador de Agentes v2.2
+ Archivo estático — editado por el usuario, leído por las IAs en cada ciclo
+ Última revisión: Parche 18 activo (Novena Auditoría)
+════════════════════════════════════════════════════════════════
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 01 — QUÉ ES ESTE SISTEMA
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SOA es un Sistema Orquestador de Agentes de IA que opera completamente
+desde WhatsApp. El usuario envía una instrucción por WhatsApp, el sistema
+la procesa a través de tres IAs especializadas en ciclo, y despliega el
+resultado en el VPS automáticamente. Todo el orquestamiento corre en n8n
+sobre Docker en Windows.
+
+El ciclo completo es:
+  WhatsApp → n8n → IA1 planifica → IA2 implementa → IA1 revisa →
+  IA3 optimiza → Claude Code despliega → notificación WhatsApp
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 02 — STACK TECNOLÓGICO (versiones exactas)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+HOST (Windows 10/11 22H2):
+  - Node.js          : 20.18.0 LTS  (base de n8n y Claude Code)
+  - PowerShell       : 7.4.6        (scripts de backup y rollback)
+  - Git              : 2.47.0       (rollback en VPS)
+  - Claude Code      : latest       (deploy al VPS via claude --print)
+  - OpenSSH Client   : incluido W10/11
+  - Ngrok            : v3.18.1      (túnel HTTPS para n8n)
+
+DOCKER (docker-compose.yml en raíz del proyecto):
+  - PostgreSQL       : 15-alpine    (contenedor: soa_postgres, puerto: 5432)
+  - Redis            : 7-alpine     (contenedor: soa_redis, puerto: 6379)
+  - Evolution API    : latest       (contenedor: evolution_api, puerto: 8080)
+  - n8n              : n8nio/n8n    (contenedor: n8n, puerto: 5678)
+
+BASE DE DATOS:
+  - DB name          : evolution_db
+  - DB user          : evolution
+  - DB password      : evolution123
+  - Usada por        : n8n + Evolution API (misma instancia PostgreSQL)
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 03 — MODELOS DE IA Y ROLES
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+IA1 — PLANIFICADORA (GPT-4o)
+  Modelo    : openai/gpt-4o-2024-11-20  (via OpenRouter)
+  Variable  : MODEL_IA1
+  Función   : Analizar tarea/error/sugerencias y generar SCRIPTS de
+              instrucciones numeradas y precisas para IA2.
+  NUNCA     : Construye código directamente. Aprueba sin verificar.
+  Formato   : SCRIPTS: / APROBADO: / RECHAZADO:
+
+IA2 — IMPLEMENTADORA / CONSTRUCTORA (Claude 3.5 Sonnet)
+  Modelo    : anthropic/claude-3-5-sonnet-20241022  (via OpenRouter)
+  Variable  : MODEL_IA2
+  Función   : Recibir SCRIPTS de IA1 e implementarlos construyendo o
+              modificando el archivo activo con precisión exacta.
+  NUNCA     : Improvisa. Agrega funcionalidades no pedidas. Toca
+              archivos distintos al archivo activo.
+  Formato   : ARCHIVO: [nombre] + bloque de código completo
+
+IA3 — OPTIMIZADORA / REVISORA (DeepSeek Chat)
+  Modelo    : deepseek/deepseek-chat  (via OpenRouter)
+  Variable  : MODEL_IA3
+  Función   : Revisar el archivo aprobado e identificar mejoras
+              concretas de calidad, rendimiento o seguridad.
+  NUNCA     : Construye código. Implementa. Pregunta.
+  Formato   : SUGERENCIAS: / SIN_SUGERENCIAS
+  Input     : SOLO el archivo activo aprobado (sin contexto adicional)
+
+WHISPER (Transcripción de audio)
+  Modelo    : whisper-1  (via OpenAI directo)
+  Variable  : WHISPER_MODEL
+  Uso       : Si el mensaje de WhatsApp es un audio, se transcribe
+              antes de pasar al ciclo IA1→IA2→IA3.
+
+CLAUDE CODE (Deploy)
+  Variable  : ANTHROPIC_API_KEY
+  Uso       : Nodo N16. Recibe los archivos de /soa/output/ y los
+              despliega al VPS via SSH.
+  Comando   : claude --print "subir archivos al VPS y ejecutar"
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 04 — APIs Y SERVICIOS EXTERNOS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+OpenRouter (IA1 + IA2 + IA3):
+  URL       : https://openrouter.ai/api/v1/chat/completions
+  Variable  : OPENROUTER_API_KEY + OPENROUTER_URL
+  Headers   : Authorization: Bearer {key}, HTTP-Referer, X-Title
+
+OpenAI (Whisper):
+  Variable  : OPENAI_API_KEY
+  Endpoint  : https://api.openai.com/v1/audio/transcriptions
+
+Anthropic (Claude Code deploy):
+  Variable  : ANTHROPIC_API_KEY
+  Uso       : Se inyecta como variable de entorno antes del comando
+              `claude --print` en el nodo N16
+
+Evolution API (WhatsApp):
+  URL interna Docker : http://evolution_api:8080  (desde n8n container)
+  URL externa host   : http://localhost:8080       (desde Windows host)
+  API Key            : soa_clave_2025
+  Variable           : WA_API_KEY
+  Instancia          : SOA
+  Número autorizado  : +17735238620
+  Versión            : 2.1.1 (no usar v1.x — API de headers cambia)
+
+Ngrok (túnel HTTPS):
+  Dominio fijo : delmy-noninclusive-editorially.ngrok-free.dev
+  Variables    : NGROK_AUTH_TOKEN, NGROK_DOMAIN
+  Uso          : Exponer n8n al exterior para que Evolution API
+                 pueda enviar webhooks
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 05 — INFRAESTRUCTURA VPS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+VPS:
+  IP              : 159.65.233.80
+  Usuario SSH     : root
+  Puerto SSH      : 22
+  Clave SSH       : /soa/ssh/id_rsa  (ruta dentro del contenedor n8n)
+  Ruta proyecto   : /var/www/proyecto
+
+Monitoreo:
+  Script          : monitoreo.bat (Tarea Programada cada 5 min)
+  Acción si caído : ping falla → POST webhook n8n /alerta-vps →
+                    notificación WhatsApp al número autorizado
+  Log             : C:\soa\logs\monitoreo.log (también /soa/logs/ en Docker)
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 06 — ESTRUCTURA DE RUTAS DEL PROYECTO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+IMPORTANTE: El volumen Docker monta C:\soa → /soa dentro del contenedor.
+Los nodos Code de n8n usan siempre rutas /soa/... (Linux), nunca C:\soa\...
+
+Rutas en el contenedor n8n (Linux):
+  /soa/context/contexto_proyecto.txt   ← ESTE ARCHIVO (estático)
+  /soa/context/contexto_sesion.txt     ← Dinámico, se sobreescribe cada ciclo
+  /soa/workspace/archivo_activo.txt    ← Puntero: ruta del archivo en trabajo
+  /soa/output/                         ← Archivos finales generados por IA2
+  /soa/rollback/                       ← Backups automáticos antes de cada ciclo
+  /soa/temp/iteraciones.json           ← Contador de iteraciones del ciclo activo
+  /soa/temp/evasiones.json             ← Contador de evasiones por IA
+  /soa/logs/monitoreo.log              ← Log de pings al VPS
+  /soa/ssh/id_rsa                      ← Clave SSH para Claude Code deploy
+  /soa/soa_config.json                 ← Config global (modelos, rutas, límites)
+
+Equivalencias Windows ↔ Docker:
+  C:\soa\workspace\archivo_activo.txt  =  /soa/workspace/archivo_activo.txt
+  C:\soa\output\                       =  /soa/output/
+  C:\soa\rollback\                     =  /soa/rollback/
+  C:\soa\temp\                         =  /soa/temp/
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 07 — CONFIGURACIÓN N8N
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Acceso n8n:
+  URL          : http://localhost:5678
+  Usuario      : admin
+  Contraseña   : AdminSOA2026*
+  Auth activa  : N8N_BASIC_AUTH_ACTIVE = true
+
+Webhook principal:
+  Path         : /webhook/soa
+  Seguridad    : Header x-webhook-key = N8N_WEBHOOK_KEY
+  Key          : soa_wh_FkpmAwyxYN4W2snFIdGyQNFOU70yRzNn5KArJZJsTRY=
+  URL completa : https://delmy-noninclusive-editorially.ngrok-free.dev/webhook/soa
+
+Permisos de nodos Code:
+  NODE_FUNCTION_ALLOW_BUILTIN   : fs, path, os, child_process
+  NODE_FUNCTION_ALLOW_EXTERNAL  : * (todos los módulos npm)
+  Zona horaria                  : America/Bogota
+
+REGLA CRÍTICA — Variables en n8n:
+  CORRECTO : $env.NOMBRE_VARIABLE  (lee del entorno Docker inyectado)
+  INCORRECTO: fs.readFileSync('.env')  ← NUNCA — el contenedor no ve C:\soa\.env
+  Todas las variables del docker-compose.yml environment: están disponibles
+  directamente con $env.NOMBRE_VARIABLE en cualquier nodo Code o Expression.
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 08 — FLUJO COMPLETO DE NODOS N8N (N01–N19)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+N01 — Webhook WhatsApp Trigger
+      URL apunta a Ngrok → /webhook/soa
+      Detecta si el payload es audio o texto.
+      Responde inmediatamente con HTTP 200 para que Evolution API
+      no reintente el envío.
+
+N02 — Function: Validar Webhook Key + Número Autorizado
+      Capa 1: Lee header x-webhook-key vs $env.N8N_WEBHOOK_KEY
+              Si no coincide → return [] (silencio total)
+      Capa 2: Compara número remitente vs $env.WA_NUMERO_AUTORIZADO
+              Si no coincide → return [] (silencio total)
+      Parsea payload de Evolution API v2 (data.message, data.key.remoteJid)
+
+N03 — IF: ¿Es "ROLLBACK"?
+      SI  → N03a Execute Command: rollback.bat (o lógica Linux equivalente)
+            → N03b WA notificación del resultado
+      NO  → N04
+
+N04 — IF: ¿Es audio?
+      SI  → N05 Whisper
+      NO  → N05b Merge (pasa texto directo)
+
+N05 — HTTP Request → OpenAI Whisper
+      Transcribe el audio a texto.
+      Modelo: $env.WHISPER_MODEL (whisper-1)
+
+N05b — Function: Merge Texto/Audio
+       Unifica la ruta de texto y audio en campo "instruccion"
+
+N06 — Function: Resolver Archivo Activo
+      Lee /soa/workspace/archivo_activo.txt
+      Si vacío → mensaje WA pidiendo ruta → detener
+      Si no existe → mensaje WA error → detener
+      Si existe → leer contenido → pasar al flujo
+
+N06_if — IF: ¿Estado OK?
+         OK    → N07
+         Error → N06b WA notificación → detener
+
+N07 — Function: Leer Contextos
+      Lee /soa/context/contexto_proyecto.txt (ESTE ARCHIVO)
+      Lee /soa/context/contexto_sesion.txt
+      Concatena ambos en variables para inyectar en todos los prompts
+
+N08 — Execute Command: Backup automático
+      Copia el archivo activo a /soa/rollback/{nombre}_{timestamp}.bak
+      ANTES de que IA2 modifique nada.
+      Si falla → detener flujo y notificar WA (sin backup no hay rollback)
+
+N08_if — IF: ¿Backup OK?
+          OK    → N09
+          Error → N08b WA error → detener
+
+N09 — Function: Contador de Iteraciones (Parche 05)
+      Lee /soa/temp/iteraciones.json
+      Loop ia1_ia2: max 10 iteraciones (configurable en soa_config.json)
+      Loop ia3:     max 5  iteraciones (configurable en soa_config.json)
+      Si se supera → mensaje WA con aviso → detener
+      "REINICIAR" en instruccion → resetea contadores
+      Nota: las evasiones NO consumen iteraciones del ciclo
+
+N09_if — IF: ¿Límite alcanzado?
+          NO    → N10 (continuar)
+          SI    → N09b WA notif límite → detener
+
+N10 — HTTP Request → IA1 Planificadora (GPT-4o via OpenRouter)
+      System: Script duro IA1 (rol PLANIFICADORA)
+      User  : contexto_proyecto + contexto_sesion + archivo activo + instrucción
+      POST  : $env.OPENROUTER_URL
+      Model : $env.MODEL_IA1
+
+N10b — Function: Extraer respuesta IA1
+       choices[0].message.content → campo respuesta_ia1
+
+N10d — Function: Detector Anti-Evasión IA1 (Parche 08)
+       Valida que respuesta contenga: SCRIPTS: / APROBADO: / RECHAZADO:
+       Detecta frases de evasión conocidas y respuestas muy cortas (<20 chars)
+       Máx 3 intentos: 0 válido→OK / 1→AVISO / 2→FORZADO / 3→detener+WA
+       Evasiones guardadas en /soa/temp/evasiones.json (independiente de iteraciones)
+
+N10d_if — IF: ¿IA1 válida?
+           SI  → N11
+           NO  → loop a N10 con script anti-evasión inyectado
+
+N11 — HTTP Request → IA2 Implementadora (Claude 3.5 via OpenRouter)
+      System: Script duro IA2 (rol CONSTRUCTORA)
+      User  : contexto_proyecto + archivo activo + SCRIPTS de IA1
+      Model : $env.MODEL_IA2
+
+N11b — Function: Extraer y Guardar Output IA2
+       Extrae bloque ARCHIVO: [nombre] + ```código```
+       Guarda en /soa/output/{nombre_archivo}
+
+N11d — Function: Detector Anti-Evasión IA2 (Parche 08)
+       Valida que respuesta contenga: ARCHIVO: + bloque ``````
+       Máx 3 intentos igual que IA1
+
+N11d_if — IF: ¿IA2 válida?
+           SI  → N12
+           NO  → loop a N11 con script anti-evasión
+
+N12 — HTTP Request → IA1 Revisión output de IA2
+      System: Script duro IA1 en modo revisión
+      User  : instrucciones originales + archivo actual + output IA2
+      Responde: APROBADO: o RECHAZADO: + nuevas instrucciones
+
+N12b — Function: Extraer revisión IA1
+       choices[0].message.content → campo respuesta_ia1_revision
+
+N13 — IF: ¿APROBADO por IA1?
+      APROBADO  → N14 (IA3)
+      RECHAZADO → N13b Prep Rechazo → loop a N09 (contador)
+                  instruccion = "CORRECCIONES: " + revisión + archivo actual
+
+N14 — HTTP Request → IA3 Optimizadora (DeepSeek via OpenRouter)
+      System: Script duro IA3 (rol OPTIMIZADORA)
+      User  : SOLO el archivo activo aprobado (sin contexto adicional)
+      Model : $env.MODEL_IA3
+
+N14b — Function: Extraer IA3
+       choices[0].message.content → campo respuesta_ia3
+
+N14d — Function: Detector Anti-Evasión IA3 (Parche 08)
+       Valida: SUGERENCIAS: o SIN_SUGERENCIAS
+       Máx 3 intentos. Al tercer fallo → fuerza SIN_SUGERENCIAS
+
+N14d_if — IF: ¿IA3 válida?
+           SI  → N15
+           NO  → loop a N14 con script anti-evasión
+
+N15 — IF: ¿SIN_SUGERENCIAS?
+      SIN_SUGERENCIAS → N16 (deploy)
+      SUGERENCIAS     → N15b Prep Sugerencias (Parche 18: umbral configurable)
+                        → loop a N09 con sugerencias como nueva instrucción de IA1
+
+N16 — Execute Command: Claude Code Deploy
+      Inyecta $env.ANTHROPIC_API_KEY al entorno
+      Ejecuta claude --print con instrucción de subir /soa/output al VPS
+      Captura todo el output (DEPLOY_OK / DEPLOY_ERROR)
+
+N17 — IF: ¿Deploy exitoso?
+      OK    → N18 (limpieza)
+      Error → N17b Prep Error → loop a N09 con el error como instrucción de IA1
+              (ciclo completo: IA1 analiza el error de deploy y genera nuevos SCRIPTS)
+
+N18 — Function: Limpieza + Resumen Sesión
+      Ejecuta equivalente a limpiar.bat:
+        - Borra temp/ (preserva .json de estado)
+        - Resetea iteraciones.json y evasiones.json
+        - Vacía archivo_activo.txt
+      Pide a IA1 resumen de sesión → escribe en contexto_sesion.txt
+      (mantiene últimas 5 sesiones)
+
+N19 — HTTP Request: WhatsApp Notificación Final
+      Envía al número autorizado:
+      "✅ PROYECTO TERMINADO — corriendo en 159.65.233.80/var/www/proyecto"
+      Incluye: nombre del archivo, iteraciones usadas, estado del deploy
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 09 — SEGURIDAD — 4 CAPAS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Capa 1 — N8N_WEBHOOK_KEY:
+  Cualquier request al webhook sin el header x-webhook-key correcto
+  es descartado silenciosamente (return []) — no confirma existencia
+  del endpoint.
+
+Capa 2 — WA_NUMERO_AUTORIZADO:
+  Solo los mensajes del número +17735238620 pasan al flujo.
+  Todos los demás son descartados silenciosamente.
+
+Capa 3 — Ngrok autenticado:
+  Token de autenticación propio. Solo esa instancia puede crear el túnel.
+
+Capa 4 — Credenciales n8n:
+  API Keys nunca expuestas en el flujo. Siempre via $env.VARIABLE
+  (inyectadas por docker-compose → entorno del contenedor).
+  Acceso a n8n protegido por Basic Auth (admin / AdminSOA2026*).
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 10 — MECANISMO DE ROLLBACK
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Backup automático:
+  - Ocurre en N08 ANTES de que IA2 toque cualquier archivo
+  - Formato: /soa/rollback/{nombre}_{YYYYMMDD_HHMMSS}.bak
+  - Si N08 falla → el flujo se detiene (no hay modificación sin backup)
+
+Rollback manual (desde WhatsApp):
+  - Usuario envía: ROLLBACK
+  - N03 lo detecta → ejecuta rollback.bat / lógica Linux equivalente
+  - Restaura el último .bak de /soa/rollback/
+  - Notifica al usuario el nombre del archivo restaurado
+
+Limpieza de backups antiguos:
+  - limpiar.bat borra backups de más de 7 días (forfiles /d -7)
+  - En Docker: equivalente con find /soa/rollback -mtime +7 -delete
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 11 — SISTEMA ANTI-EVASIÓN (Parche 08)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Qué se considera evasión (para cualquier IA):
+  - Respuesta sin el formato obligatorio del rol
+  - Frases como: "necesito más contexto", "no tengo información",
+    "te recomiendo", "como modelo de lenguaje", "¿podrías aclarar",
+    "antes de proceder", "debo mencionar", "no es posible sin",
+    "i need more context", "i cannot", "could you clarify"
+  - Respuesta vacía o con menos de 20 caracteres
+  - Cualquier pregunta de vuelta al usuario
+
+Protocolo de respuesta a evasión:
+  Intento 0 → IA responde con evasión → contador++ → inyectar script AVISO
+  Intento 1 → IA vuelve a evadir      → contador++ → inyectar script FORZADO
+  Intento 2 → IA sigue evadiendo      → contador=3 → notificar WA + detener flujo
+
+Contadores:
+  Archivo   : /soa/temp/evasiones.json  { "ia1": 0, "ia2": 0, "ia3": 0 }
+  Separados : evasiones NO consumen iteraciones del ciclo principal
+  Reset     : al completar ciclo exitoso (N18 limpieza) o con REINICIAR
+
+Formatos válidos por IA:
+  IA1 : contiene SCRIPTS: o APROBADO: o RECHAZADO:
+  IA2 : contiene ARCHIVO: + bloque de código ```
+  IA3 : contiene SUGERENCIAS: o exactamente SIN_SUGERENCIAS
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 12 — PARCHES ACTIVOS Y SUS EFECTOS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Parche 01 — Puerto configurable:
+  N8N_PORT configurable en .env. iniciar_n8n.bat verifica que el
+  puerto esté libre antes de arrancar.
+
+Parche 02 — SSH Key paths:
+  VPS_SSH_KEY_PATH debe usar barras normales (C:/Users/.../id_rsa).
+  En n8n preferir pegar el contenido de id_rsa directamente en la
+  credencial SSH de n8n (más seguro que la ruta).
+
+Parche 03 — validar_env.bat:
+  Ejecutar siempre antes de iniciar n8n. Verifica 12 variables
+  obligatorias. Bloquea el arranque si alguna falta.
+
+Parche 04 — Archivo activo vacío:
+  N06 detecta archivo_activo.txt vacío → pregunta al usuario por WA
+  qué archivo trabajar → detiene flujo hasta respuesta.
+
+Parche 05 — Contador de iteraciones:
+  Máx 10 iteraciones ciclo IA1↔IA2. Máx 5 para IA3.
+  Configurable en /soa/soa_config.json bajo "ciclo".
+  REINICIAR desde WhatsApp resetea ambos contadores.
+
+Parche 06 — ANTHROPIC_API_KEY para Claude Code:
+  Se inyecta antes del comando claude --print en N16.
+  En Docker: export ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" antes
+  de llamar al binario de Claude Code.
+
+Parche 07 — Webhook protegido con API Key:
+  N8N_WEBHOOK_KEY en .env y en Evolution API → Custom Headers.
+  4 capas de seguridad activas en el sistema.
+
+Parche 08 — Sistema Anti-Evasión:
+  Ver sección 11. Detectores después de N10, N11, N12 y N14.
+  Máx 3 intentos por IA antes de notificar al usuario y detener.
+
+Parche 18 — Umbrales configurables (Novena Auditoría):
+  MED-01: blancos_previos_marcador = 1 (default, era 2 fijo)
+          0 = el marcador activa corte sin líneas en blanco previas
+          Configurable en N01 (rango 0-5). Guardado en config.
+  MED-02: blancas_corte_sugerencias = 3 (default, era 2 fijo)
+          Configurable en N01 (rango 1-10). Guardado en config.
+          Permite a IA3 separar grupos de sugerencias con 2 blancos
+          sin que se corte la lista prematuramente.
+  LOW-01: Heredocs con cierre flexible documentados.
+          Cierre con espacios opcionales al final soportado.
+          Heredoc inline (apertura y cierre en misma línea) no soportado
+          → comportamiento conservador: token asumido dentro del heredoc.
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 13 — soa_config.json — VALORES Y SIGNIFICADO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Ruta en Docker: /soa/soa_config.json
+Ruta en Windows: C:\soa\soa_config.json
+
+Contenido actual:
+{
+  "modelos": {
+    "ia1": "openai/gpt-4o-2024-11-20",
+    "ia2": "anthropic/claude-3-5-sonnet-20241022",
+    "ia3": "deepseek/deepseek-chat",
+    "whisper": "whisper-1"
+  },
+  "rutas": {
+    "workspace": "/soa/workspace",
+    "output":    "/soa/output",
+    "rollback":  "/soa/rollback",
+    "temp":      "/soa/temp",
+    "context":   "/soa/context"
+  },
+  "ciclo": {
+    "max_iteraciones_ia1_ia2": 10,
+    "max_iteraciones_ia3": 5
+  },
+  "vps": {
+    "proyecto_path": "/var/www/proyecto"
+  },
+  "blancos_previos_marcador": 1,
+  "blancas_corte_sugerencias": 3
+}
+
+Nota: Los nodos Code siempre leen este archivo con fs.readFileSync
+y hacen fallback a defaults si no existe. NUNCA leen .env con fs.
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 14 — SCRIPTS WINDOWS / DOCKER
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+limpiar.bat / equivalente Docker:
+  - Borra contenido de C:\soa\temp\ (o /soa/temp/)
+  - Borra backups de más de 7 días en /soa/rollback/
+  - Vacia archivo_activo.txt
+  - Borra evasiones.json y resetea iteraciones.json
+  - Se ejecuta en N18 al completar ciclo exitoso
+
+rollback.bat / equivalente Docker:
+  - Lee el .bak más reciente de /soa/rollback/
+  - Lo copia al workspace con el nombre original
+  - Se ejecuta en N03a cuando usuario envía ROLLBACK por WA
+
+monitoreo.bat (Tarea Programada Windows cada 5 min):
+  - Hace ping a 159.65.233.80
+  - Si falla → POST al webhook n8n /alerta-vps → notificación WA
+  - Log en C:\soa\logs\monitoreo.log / /soa/logs/monitoreo.log
+
+verificar_instalacion.bat:
+  - Verifica: Node.js, Claude Code, PowerShell 7, Git, OpenSSH, Ngrok
+  - Verifica existencia de C:\soa\.env
+  - Crea directorios faltantes automáticamente
+  - Ejecutar como Administrador
+
+validar_env.bat:
+  - Verifica 12 variables obligatorias en C:\soa\.env
+  - Bloquea el arranque si alguna está vacía
+  - Ejecutar ANTES de iniciar n8n
+
+iniciar_n8n.bat:
+  - Verifica que el puerto N8N_PORT esté libre
+  - Arranca n8n (aplicación de escritorio)
+  - Espera 3 segundos
+  - Arranca Ngrok con el dominio configurado
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 15 — COMANDOS DE OPERACIÓN COTIDIANA
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Desde WhatsApp (número +17735238620):
+  - Enviar tarea     → texto o audio describiendo lo que se quiere hacer
+  - ROLLBACK         → restaurar último backup del archivo activo
+  - REINICIAR        → resetear contadores de iteraciones y evasiones
+
+Desde Docker host (Windows):
+  docker-compose up -d                  → levantar todos los servicios
+  docker-compose down                   → bajar todos los servicios
+  docker logs n8n -f                    → ver logs de n8n en tiempo real
+  docker logs evolution_api -f          → ver logs de Evolution API
+  docker exec n8n sh -c "cat /soa/..."  → inspeccionar archivos del contenedor
+  docker exec n8n sh -c "ls /soa/output/" → ver archivos generados por IA2
+
+Desde PowerShell 7 (prueba de humo):
+  pwsh -File test_soa.ps1               → ejecutar suite de tests completa
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 16 — ERRORES COMUNES Y SOLUCIONES
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+PROBLEMA: Variables vacías en nodos Code de n8n
+CAUSA   : Se intentó leer con fs.readFileSync('C:\\soa\\.env')
+SOLUCIÓN: Usar SIEMPRE $env.NOMBRE_VARIABLE — las variables están
+          inyectadas por docker-compose en el entorno del contenedor
+
+PROBLEMA: Evolution API no envía webhooks a n8n
+CAUSA   : URL del webhook apunta a localhost (inaccesible externamente)
+SOLUCIÓN: La URL debe ser la de Ngrok, no localhost:
+          https://delmy-noninclusive-editorially.ngrok-free.dev/webhook/soa
+
+PROBLEMA: n8n no puede llamar a Evolution API
+CAUSA   : Usar http://localhost:8080 desde dentro del contenedor n8n
+SOLUCIÓN: Usar el nombre del contenedor Docker:
+          http://evolution_api:8080  (variable WA_API_URL en docker-compose)
+
+PROBLEMA: N08 falla — no puede escribir en /soa/rollback/
+CAUSA   : El directorio no existe en el contenedor
+SOLUCIÓN: docker exec n8n sh -c "mkdir -p /soa/rollback /soa/output /soa/temp /soa/context /soa/workspace"
+
+PROBLEMA: IA no responde con formato correcto
+CAUSA   : Evasión del modelo o prompt demasiado ambiguo
+SOLUCIÓN: El sistema maneja automáticamente hasta 3 intentos.
+          Si se agota → enviar REINICIAR por WA
+
+PROBLEMA: Deploy falla (DEPLOY_ERROR en N16)
+CAUSA   : ANTHROPIC_API_KEY no inyectada o claude no en PATH
+SOLUCIÓN: Verificar que ANTHROPIC_API_KEY esté en docker-compose.yml
+          y que Claude Code esté instalado: npm install -g @anthropic-ai/claude-code
+
+PROBLEMA: Webhook key rechazada silenciosamente
+CAUSA   : Evolution API no envía el header x-webhook-key
+SOLUCIÓN: Configurar en Evolution API → Webhook → Custom Headers:
+          x-webhook-key: soa_wh_FkpmAwyxYN4W2snFIdGyQNFOU70yRzNn5KArJZJsTRY=
+
+PROBLEMA: Número de WhatsApp bloqueado en N02
+CAUSA   : WA_NUMERO_AUTORIZADO tiene formato incorrecto
+SOLUCIÓN: Debe ser +17735238620 (con + y código de país)
+          El código compara sin caracteres no numéricos
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 17 — DESCRIPCIÓN DEL PROYECTO A DESARROLLAR
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[COMPLETAR AQUÍ — describe el proyecto que las IAs van a construir]
+
+Ejemplo del tipo de información que va en esta sección:
+  - Nombre y propósito del proyecto
+  - Stack tecnológico del proyecto (Node.js, Python, React, etc.)
+  - Base de datos que usa el proyecto (PostgreSQL, MongoDB, etc.)
+  - Rutas exactas en el VPS donde se despliega
+  - Variables de entorno específicas del proyecto
+  - Endpoints o funcionalidades ya implementadas
+  - Convenciones de código del proyecto (tabs vs spaces, ES6+, etc.)
+  - Dependencias npm/pip del proyecto
+  - Cómo se reinicia el servidor en el VPS después del deploy
+  - URLs de producción del proyecto
+
+IMPORTANTE: Esta sección se lee en cada ciclo por IA1, IA2 e IA3.
+Mientras más detallada sea, menos iteraciones se necesitan para
+que las IAs produzcan código correcto y funcional para tu proyecto.
+
+────────────────────────────────────────────────────────────────
+ FIN DEL ARCHIVO — SOA v2.2 — Parche 18 activo
+ Las IAs leen este archivo completo en cada mensaje.
+ Editarlo no requiere reiniciar n8n.
+────────────────────────────────────────────────────────────────
